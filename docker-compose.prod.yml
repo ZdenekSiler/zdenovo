@@ -28,6 +28,11 @@ services:
 
   nginx:
     image: nginx:1.27-alpine
+    # Reload every 6h so certificates renewed by the certbot service are picked up. nginx reads
+    # certs only at startup/reload, and on 2026-11-08 it served an expired one for two months'
+    # worth of uptime while the renewed cert sat on disk (Cloudflare 526). exec keeps nginx PID 1,
+    # so `docker stop` still shuts it down cleanly.
+    command: /bin/sh -c 'while :; do sleep 6h & wait $${!}; nginx -s reload; done & exec nginx -g "daemon off;"'
     ports:
       - "80:80"
       - "443:443"
