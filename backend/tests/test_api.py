@@ -177,6 +177,74 @@ def test_unpublish_not_found_returns_404(admin_client):
 
 # ── Reactions ─────────────────────────────────────────────────────────────────
 
+@pytest.fixture()
+def _fresh_limiter():
+    """Reaction routes share one per-IP bucket; reset it so tests don't starve each other."""
+    from rate_limit import limiter
+    limiter.reset()
+    yield
+
+
+def _new_visitor(client):
+    """Forget the cookie so the next request comes from a brand-new anonymous visitor."""
+    client.cookies.clear()
+
+
+def test_react_up_sets_visitor_cookie(client, _fresh_limiter):
+    r = client.post("/api/posts/htmx-is-enough/react")
+    assert r.status_code == 200
+    assert "zdn_visitor" in r.cookies
+
+
+def test_react_up_same_visitor_counts_once(client, _fresh_limiter):
+    client.post("/api/posts/htmx-is-enough/react")
+    r = client.post("/api/posts/htmx-is-enough/react")
+    assert r.text == "1"
+
+
+def test_react_switch_up_to_down_moves_the_vote(client, _fresh_limiter):
+    client.post("/api/posts/htmx-is-enough/react")
+    r_down = client.post("/api/posts/htmx-is-enough/react-down")
+    assert r_down.text == "1"
+    r_up = client.post("/api/posts/htmx-is-enough/react")
+    assert r_up.text == "1"
+    page = client.get("/blog/htmx-is-enough").text
+    assert 'id="react-up-btn"' in page and 'id="react-down-btn"' in page
+
+
+def test_react_different_visitors_are_counted_separately(client, _fresh_limiter):
+    client.post("/api/posts/htmx-is-enough/react")
+    _new_visitor(client)
+    r = client.post("/api/posts/htmx-is-enough/react")
+    assert r.text == "2"
+
+
+def test_react_keeps_counts_from_before_the_reactions_table(client, test_db, _fresh_limiter):
+    import sqlite3
+    with sqlite3.connect(test_db) as conn:
+        conn.execute("UPDATE posts SET reactions = 5 WHERE slug = 'htmx-is-enough'")
+    r = client.post("/api/posts/htmx-is-enough/react")
+    assert r.text == "6"
+
+
+def test_react_stores_no_ip_or_user_agent(client, test_db, _fresh_limiter):
+    import sqlite3
+    client.post("/api/posts/htmx-is-enough/react")
+    with sqlite3.connect(test_db) as conn:
+        cols = [row[1] for row in conn.execute("PRAGMA table_info(post_reactions)")]
+        key = conn.execute("SELECT visitor_key FROM post_reactions").fetchone()[0]
+    assert cols == ["post_slug", "visitor_key", "direction", "created_at"]
+    assert len(key) == 64  # SHA-256 hex, not the raw cookie value
+
+
+def test_post_page_marks_current_vote(client, _fresh_limiter):
+    client.post("/api/posts/htmx-is-enough/react-down")
+    page = client.get("/blog/htmx-is-enough").text
+    assert 'id="react-down-btn"' in page
+    assert "reacted" in page.split('id="react-down-btn"')[1].split(">")[0]
+    assert "reacted" not in page.split('id="react-up-btn"')[1].split(">")[0]
+
+
 def test_react_up_increments_count(client):
     r = client.post("/api/posts/htmx-is-enough/react")
     assert r.status_code == 200
@@ -205,9 +273,10 @@ def test_react_down_missing_post_returns_404(client):
     r = client.post("/api/posts/no-such/react-down")
     assert r.status_code == 404
 
-def test_react_up_and_down_are_independent(client):
-    # Up and down counters must not affect each other
+def test_react_up_and_down_are_independent(client, _fresh_limiter):
+    # Different visitors' up and down votes are separate counters
     up = int(client.post("/api/posts/htmx-is-enough/react").text)
+    _new_visitor(client)
     down = int(client.post("/api/posts/htmx-is-enough/react-down").text)
     assert up == 1
     assert down == 1
