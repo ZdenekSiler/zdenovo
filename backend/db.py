@@ -99,6 +99,18 @@ def init_db() -> None:
         if "gen_cost_usd" not in draft_cols:
             conn.execute("ALTER TABLE drafts ADD COLUMN gen_cost_usd REAL")
 
+        # One reaction per anonymous visitor per post. visitor_key is the SHA-256 of a random
+        # cookie value; no IP address or user agent is stored.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS post_reactions (
+                post_slug   TEXT NOT NULL,
+                visitor_key TEXT NOT NULL,
+                direction   TEXT NOT NULL CHECK (direction IN ('up', 'down')),
+                created_at  TEXT NOT NULL,
+                PRIMARY KEY (post_slug, visitor_key)
+            )
+        """)
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS comments (
                 id           TEXT PRIMARY KEY,

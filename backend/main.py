@@ -44,6 +44,7 @@ from routers.topics_api import _enrich_topics, _load_topics, _save_topics, _slug
 from routers.auth import AdminRequired, _is_admin, require_admin, validate_redirect_url, verify_admin_password
 from routers.deploys_api import router as deploys_router
 from routers.seo import router as seo_router
+from visitor import get_user_vote
 
 BASE_DIR = Path(__file__).parent.parent  # zdenovo/
 
@@ -316,6 +317,7 @@ async def post(request: Request, slug: str) -> str:
         "series_position": series_position,
         "series_title": series_title,
         "is_admin": False,
+        "user_vote": get_user_vote(request, slug),
     })
 
 

@@ -15,6 +15,7 @@ from data.categories import categorize, load_categories
 from data.posts import search_posts as _search_posts
 from db import get_conn, row_to_dict
 from rate_limit import limiter
+from visitor import get_or_create_visitor, set_visitor_cookie
 
 logger = logging.getLogger(__name__)
 
@@ -187,34 +188,52 @@ def unpublish_post(slug: str, _: None = Depends(_get_require_admin())) -> None:
         conn.execute("DELETE FROM posts WHERE slug = ?", (slug,))
 
 
+_REACTION_COLUMN = {"up": "reactions", "down": "reactions_down"}
+
+
+def _cast_reaction(slug: str, direction: str, request: Request) -> HTMLResponse:
+    """Record one visitor's vote (changing it if they already voted) and return the new count."""
+    visitor, new_raw = get_or_create_visitor(request)
+    column = _REACTION_COLUMN[direction]
+    with get_conn() as conn:
+        if conn.execute("SELECT 1 FROM posts WHERE slug = ?", (slug,)).fetchone() is None:
+            raise HTTPException(status_code=404, detail="Post not found")
+        prev = conn.execute(
+            "SELECT direction FROM post_reactions WHERE post_slug = ? AND visitor_key = ?",
+            (slug, visitor),
+        ).fetchone()
+        prev_direction = prev["direction"] if prev else None
+        if prev_direction != direction:
+            conn.execute(
+                """INSERT INTO post_reactions (post_slug, visitor_key, direction, created_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(post_slug, visitor_key)
+                   DO UPDATE SET direction = excluded.direction, created_at = excluded.created_at""",
+                (slug, visitor, direction, datetime.now(timezone.utc).isoformat()),
+            )
+            # Adjust the cached totals incrementally so counts from before this table existed survive.
+            conn.execute(f"UPDATE posts SET {column} = {column} + 1 WHERE slug = ?", (slug,))
+            if prev_direction:
+                old_column = _REACTION_COLUMN[prev_direction]
+                conn.execute(f"UPDATE posts SET {old_column} = {old_column} - 1 WHERE slug = ?", (slug,))
+        count = conn.execute(f"SELECT {column} FROM posts WHERE slug = ?", (slug,)).fetchone()[column]
+    response = HTMLResponse(content=str(count))
+    set_visitor_cookie(response, new_raw)
+    return response
+
+
 @router.post("/{slug}/react", response_class=HTMLResponse)
 @limiter.limit("3/minute")
 def react_to_post(slug: str, request: Request) -> HTMLResponse:
-    """Thumbs-up reaction (rate limited, public). Returns updated count for HTMX swap."""
-    with get_conn() as conn:
-        row = conn.execute("SELECT slug FROM posts WHERE slug = ?", (slug,)).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="Post not found")
-        conn.execute("UPDATE posts SET reactions = reactions + 1 WHERE slug = ?", (slug,))
-        count = conn.execute(
-            "SELECT reactions FROM posts WHERE slug = ?", (slug,)
-        ).fetchone()["reactions"]
-    return HTMLResponse(content=str(count))
+    """Thumbs-up reaction: one vote per anonymous visitor (rate limited). Returns the count for HTMX."""
+    return _cast_reaction(slug, "up", request)
 
 
 @router.post("/{slug}/react-down", response_class=HTMLResponse)
 @limiter.limit("3/minute")
 def react_down_to_post(slug: str, request: Request) -> HTMLResponse:
-    """Thumbs-down reaction (rate limited, public). Returns updated count for HTMX swap."""
-    with get_conn() as conn:
-        row = conn.execute("SELECT slug FROM posts WHERE slug = ?", (slug,)).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="Post not found")
-        conn.execute("UPDATE posts SET reactions_down = reactions_down + 1 WHERE slug = ?", (slug,))
-        count = conn.execute(
-            "SELECT reactions_down FROM posts WHERE slug = ?", (slug,)
-        ).fetchone()["reactions_down"]
-    return HTMLResponse(content=str(count))
+    """Thumbs-down reaction: one vote per anonymous visitor (rate limited). Returns the count for HTMX."""
+    return _cast_reaction(slug, "down", request)
 
 
 @router.patch("/{slug}/series", status_code=204)
